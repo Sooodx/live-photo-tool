@@ -10,7 +10,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.config import THUMBNAIL_FPS, Settings
-from app.schemas import DeleteResponse, SessionStatus, ThumbnailItem, ThumbnailsResponse, UploadResponse
+from app.schemas import (
+    DeleteResponse, SessionStatus, ThumbnailItem, ThumbnailsResponse, UploadResponse, WaveformResponse,
+)
 from app.services import ffmpeg_service
 from app.services.session_manager import Session, SessionManager, UploadTooLarge, copy_upload
 
@@ -132,6 +134,14 @@ def thumbnails(session: SessionDep) -> ThumbnailsResponse:
         for file in files
     ]
     return ThumbnailsResponse(count=len(items), width=ffmpeg_service.thumbnail_width(session.video), items=items)
+
+
+@router.get("/session/{session_id}/waveform")
+def waveform(session: SessionDep) -> WaveformResponse:
+    try:
+        return WaveformResponse.model_validate_json(session.waveform_path.read_bytes())
+    except FileNotFoundError:
+        return WaveformResponse(peaks=[])
 
 
 @router.get("/session/{session_id}/thumbnails/{filename}", response_class=FileResponse,

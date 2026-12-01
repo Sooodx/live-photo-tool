@@ -13,6 +13,7 @@ interface PreviewProps {
   format: OutputFormat
   clock: VideoClock
   phase: LivePhase
+  hasPlayed: boolean
   coverRef: RefObject<HTMLCanvasElement | null>
   coverReady: boolean
   exactCover?: string
@@ -45,7 +46,7 @@ function LiveBadge({ phase, format, clock, selection, exactProgress }: Pick<Prev
 
 export function LivePhotoPreview(props: PreviewProps) {
   const pointer = useRef<number | null>(null)
-  const { phase, coverRef, coverReady, exactCover, exactMedia, fallbackFrame, playable, onPlay, onStop } = props
+  const { phase, hasPlayed, coverRef, coverReady, exactCover, exactMedia, fallbackFrame, playable, onPlay, onStop } = props
   const moving = phase === 'playing'
 
   function release(pointerId: number) {
@@ -63,7 +64,8 @@ export function LivePhotoPreview(props: PreviewProps) {
         {exactCover && <img src={exactCover} alt="" draggable={false} />}
       </div>
       <button
-        className="live-interaction" type="button" aria-label={phase === 'idle' ? '按住播放动态照片' : '返回封面'}
+        className="live-interaction" type="button" data-live-surface
+        aria-label={phase === 'idle' ? '按住播放动态照片' : '返回封面'}
         title="按住播放动态照片" disabled={!playable}
         onPointerDown={event => {
           if (event.button !== 0 || pointer.current !== null) return
@@ -82,13 +84,17 @@ export function LivePhotoPreview(props: PreviewProps) {
       >
         <LiveBadge {...props} />
       </button>
+      <span className="live-hint" data-visible={(phase === 'idle' && !hasPlayed) || undefined} aria-hidden="true">
+        按住画面或空格键预览动态效果
+      </span>
     </>
   )
 }
 
-export function LivePhotoControls({ phase, exact, available, busy, validationDisabled, playable,
-  onPlay, onStop, onValidate, onExact, audio }: {
+export function LivePhotoControls({ phase, format, exact, available, busy, validationDisabled, playable,
+  onPlay, onStop, onFormat, onValidate, onExact, audio }: {
   phase: LivePhase
+  format: OutputFormat
   exact: boolean
   available: boolean
   busy: boolean
@@ -96,6 +102,7 @@ export function LivePhotoControls({ phase, exact, available, busy, validationDis
   playable: boolean
   onPlay: () => void
   onStop: () => void
+  onFormat: (format: OutputFormat) => void
   onValidate: () => void
   onExact: (exact: boolean) => void
   audio: ReactNode
@@ -107,6 +114,10 @@ export function LivePhotoControls({ phase, exact, available, busy, validationDis
           <button className="button primary" onClick={onPlay} disabled={!playable}><Play size={15} fill="currentColor" /> 播放动态效果</button> :
           <ResetPlaybackButton onClick={onStop} />}
         {audio}
+      </div>
+      <div className="segmented live-format" role="group" aria-label="动态照片格式">
+        <button aria-pressed={format === 'apple'} onClick={() => onFormat('apple')}>Apple LIVE</button>
+        <button aria-pressed={format === 'samsung'} onClick={() => onFormat('samsung')}>Android MOTION</button>
       </div>
       <div className="toolbar-group live-validate">
         {available && <div className="segmented render-toggle" aria-label="预览来源">

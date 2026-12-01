@@ -20,7 +20,9 @@ from PIL import Image
 
 from app.config import Settings
 from app.main import create_app
+from app.schemas import Adjustments
 from app.services import ffmpeg_service
+from app.services.lut_service import LutService
 
 
 GRADE = {
@@ -101,6 +103,17 @@ def session(client, source_video):
     base = f"/api/session/{info['session_id']}"
     response = client.get(base + "/events")
     return info, base, response
+
+
+@pytest.fixture(scope="module")
+def neutral_video(tmp_path_factory):
+    path = tmp_path_factory.mktemp("neutral") / "neutral.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=30:d=4",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path),
+    ], check=True)
+    return path
 
 
 def test_health_static_spa_and_cors(client):
@@ -220,6 +233,24 @@ def test_upload_progress_proxy_range_and_thumbnails(client, session, tmp_path):
     assert client.get(base + "/thumbnails/9999.jpg").status_code == 404
 
 
+def test_audio_waveform_returns_normalized_peak_buckets(client, session, settings, tmp_path):
+    info, base, _ = session
+    response = client.get(base + "/waveform")
+    assert response.status_code == 200, response.text
+    peaks = response.json()["peaks"]
+    assert len(peaks) == 120
+    assert all(0 <= peak <= 1 and round(peak, 3) == peak for peak in peaks)
+    assert max(peaks) > 0.1
+    assert json.loads((settings.workspace_dir / info["session_id"] / "waveform.json").read_text()) == {
+        "peaks": peaks,
+    }
+
+    failed = tmp_path / "failed-waveform.json"
+    video = ffmpeg_service.probe(settings.workspace_dir / info["session_id"] / "original.mov")
+    ffmpeg_service.generate_waveform(tmp_path / "missing.mp4", failed, video)
+    assert json.loads(failed.read_text()) == {"peaks": []}
+
+
 def test_uploaded_luts_survive_video_changes_and_app_restart(client, settings):
     manager = client.app.state.sessions
     with manager.new_workspace("first.mp4", ".mp4") as first:
@@ -267,6 +298,110 @@ def test_uploaded_luts_survive_video_changes_and_app_restart(client, settings):
     with TestClient(create_app(settings)) as restarted:
         verify_library(restarted)
     assert client.delete(f"/api/session/{second.session_id}").json() == {"deleted": True}
+
+
+def test_delete_custom_lut_and_reject_protected_luts(client, settings):
+    contents = (settings.luts_dir / "user" / "Film Grade.cube").read_bytes()
+    upload = client.post("/api/luts/upload", files={"file": ("Delete Me.cube", contents)})
+    assert upload.status_code == 200, upload.text
+    lut_id = upload.json()["lut_id"]
+    endpoint = f"/api/luts/{lut_id}"
+    assert any(item["id"] == lut_id for item in client.get("/api/luts").json()["luts"])
+    removed = client.delete(endpoint)
+    assert removed.status_code == 200
+    assert removed.json() == {"deleted": True}
+    assert not any(item["id"] == lut_id for item in client.get("/api/luts").json()["luts"])
+    assert client.get(endpoint + "/raw").status_code == 404
+    for missing in (lut_id, "custom_" + "0" * 32, "invalid"):
+        response = client.delete(f"/api/luts/{missing}")
+        assert response.status_code == 404
+        assert response.json() == {"detail": "LUT 不存在"}
+    for protected in ("builtin_daedal_mono_contrast", "user_Film_Grade"):
+        response = client.delete(f"/api/luts/{protected}")
+        assert response.status_code == 403
+        assert response.json() == {"detail": "仅允许删除用户上传的自定义 LUT"}
+        assert client.get(f"/api/luts/{protected}/raw").status_code == 200
+
+
+def test_delete_lut_refuses_symlinked_entries_and_uploads_directory(tmp_path):
+    service = LutService(tmp_path / "library")
+    service.uploads_dir.mkdir(parents=True)
+    lut_id = "custom_" + "0" * 32
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    entry = service.uploads_dir / lut_id
+    entry.symlink_to(outside, target_is_directory=True)
+    assert not service.delete(lut_id)
+    assert entry.is_symlink() and outside.is_dir()
+
+    entry.unlink()
+    service.uploads_dir.rmdir()
+    (outside / lut_id).mkdir()
+    service.uploads_dir.symlink_to(outside, target_is_directory=True)
+    assert not service.delete(lut_id)
+    assert (outside / lut_id).is_dir()
+
+
+def test_color_matrix_math_and_filter_order():
+    matrix = ffmpeg_service.compute_color_matrix
+    assert matrix({}) is None
+    assert matrix({"temperature": 0.001, "tint": -0.001, "exposure": 80}) is None
+    assert matrix(Adjustments().model_dump()) is None
+    assert Adjustments(temperature=150, tint=-200, saturation=-150).model_dump() == {
+        "temperature": 100, "tint": -100, "saturation": -100,
+        "exposure": 0, "contrast": 0, "highlights": 0, "shadows": 0, "whites": 0, "blacks": 0,
+    }
+
+    luma = (0.2126, 0.7152, 0.0722)
+    assert matrix({"saturation": -100}) == luma * 3
+    for temperature, tint in ((100, 0), (-100, 0), (0, 50), (37, -66)):
+        values = matrix({"temperature": temperature, "tint": tint, "saturation": 42})
+        channels = [0.45 * sum(values[index:index + 3]) for index in (0, 3, 6)]
+        assert sum(value * weight for value, weight in zip(channels, luma)) == pytest.approx(0.45, abs=1e-6)
+
+    limit = matrix({"temperature": -100, "tint": 100, "saturation": 100})
+    assert matrix({"temperature": -800, "tint": 300, "saturation": 450}) == limit
+    assert limit[-1] == 2.0
+    assert all(-2 <= value <= 2 for value in limit)
+
+    graph = ffmpeg_service.build_video_filter(
+        Path("style.cube"), 0.5, {"temperature": 50, "exposure": 10, "contrast": 20, "shadows": 8},
+        160, 90,
+    )
+    filters = ("lut3d=", "blend=", "format=rgb24", "colorchannelmixer=", "exposure=", "eq=", "curves=", "scale=")
+    positions = [graph.index(name) for name in filters]
+    assert positions == sorted(positions)
+
+
+def test_white_balance_is_applied_to_preview_and_export(client, neutral_video):
+    info = upload(client, neutral_video)
+    base = f"/api/session/{info['session_id']}"
+    warm = {"temperature": 85, "tint": 35, "saturation": 25}
+
+    def center_pixel(content):
+        with Image.open(BytesIO(content)) as image:
+            return image.convert("RGB").getpixel((80, 45))
+
+    neutral = client.post(base + "/preview-frame", json={"time": 0.5})
+    graded = client.post(base + "/preview-frame", json={"time": 0.5, "adjustments": warm})
+    assert neutral.status_code == graded.status_code == 200
+    r, _, b = center_pixel(neutral.content)
+    assert abs(r - b) <= 2
+    r, _, b = center_pixel(graded.content)
+    assert r - b >= 30
+
+    response = client.post(base + "/export", json={
+        "in_point": 0, "out_point": 1, "cover_time": 0.5, "format": "samsung", "adjustments": warm,
+    })
+    assert response.status_code == 200, response.text
+    r, _, b = center_pixel(response.content)
+    assert r - b >= 30
+    frame = subprocess.run([
+        "ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1",
+    ], input=samsung_embedded_video(response.content), capture_output=True, check=True).stdout
+    r, _, b = center_pixel(frame)
+    assert r - b >= 30
+    assert client.delete(base).json() == {"deleted": True}
 
 
 def test_preview_frames_with_grading_and_unique_outputs(client, session, settings):
@@ -413,6 +548,174 @@ def test_long_video_selection_previews_and_exports_at_full_length(client, tmp_pa
     assert client.delete(base).json() == {"deleted": True}
 
 
+@pytest.fixture
+def pace_export_process(monkeypatch):
+    def pace(readrate):
+        original_popen = subprocess.Popen
+        started = Event()
+        processes = []
+
+        def popen(command, *args, **kwargs):
+            is_export = (
+                command[0] == "ffmpeg" and "-progress" in command
+                and Path(command[-1]).parent.name.startswith("export-")
+            )
+            if not is_export:
+                return original_popen(command, *args, **kwargs)
+            input_index = command.index("-i")
+            command = [*command[:input_index], "-readrate", str(readrate), *command[input_index:]]
+            process = original_popen(command, *args, **kwargs)
+            processes.append(process)
+            started.set()
+            return process
+
+        monkeypatch.setattr(ffmpeg_service.subprocess, "Popen", popen)
+        return started, processes
+
+    return pace
+
+
+@pytest.mark.parametrize(("format", "filename", "media_type"), [
+    ("apple", "Async.zip", "application/zip"),
+    ("samsung", "MVAsync.jpg", "image/jpeg"),
+])
+def test_async_export_progress_and_one_time_download(
+    client, neutral_video, settings, pace_export_process, format, filename, media_type,
+):
+    info = upload(client, neutral_video)
+    base = f"/api/session/{info['session_id']}"
+    assert status_events(client.get(base + "/events"))[-1]["status"] == "ready"
+    started, _ = pace_export_process(2)
+    response = client.post(base + "/exports", json={
+        "in_point": 0, "out_point": 4, "cover_time": 0.5, "format": format, "output_name": "Async",
+    })
+    assert response.status_code == 200, response.text
+    job = response.json()
+    assert job["status"] == "running"
+    export_id = job["export_id"]
+    endpoint = base + f"/exports/{export_id}"
+    directory = settings.workspace_dir / info["session_id"] / "output" / f"export-{export_id}"
+    assert started.wait(5)
+    assert client.get(endpoint + "/download").status_code == 409
+    events = client.get(endpoint + "/events")
+    assert events.headers["content-type"].startswith("text/event-stream")
+    assert events.headers["cache-control"] == "no-cache"
+    assert events.headers["x-accel-buffering"] == "no"
+    states = status_events(events)
+    assert all(state["export_id"] == export_id for state in states)
+    assert states[0]["stage"] == "video" and states[0]["progress"] == 0
+    assert any(state["stage"] == "video" and 0 < state["progress"] < 80 for state in states)
+    assert [(state["stage"], state["progress"]) for state in states if state["stage"] != "video"] == [
+        ("cover", 85), ("package", 92), ("ready", 100),
+    ]
+    assert [state["progress"] for state in states] == sorted({state["progress"] for state in states})
+    assert states[-1] == {
+        "export_id": export_id, "status": "ready", "stage": "ready", "progress": 100,
+        "filename": filename, "error": None,
+    }
+    assert client.get(endpoint + "/status").json() == states[-1]
+    assert client.delete(endpoint).json() == {"cancelled": False}
+    assert (directory / filename).is_file()
+
+    download = client.get(endpoint + "/download")
+    assert download.status_code == 200
+    assert download.headers["content-type"] == media_type
+    assert download.headers["content-disposition"] == f'attachment; filename="{filename}"'
+    if format == "apple":
+        with ZipFile(BytesIO(download.content)) as archive:
+            assert archive.testzip() is None
+            assert set(archive.namelist()) == {"Async.heic", "Async.mov"}
+    else:
+        with Image.open(BytesIO(download.content)) as cover:
+            assert cover.size == (160, 90)
+        assert samsung_embedded_video(download.content)[4:12] == b"ftypmp42"
+    assert not directory.exists()
+    for suffix in ("/download", "/status", "/events"):
+        assert client.get(endpoint + suffix).status_code == 404
+    assert client.delete(endpoint).status_code == 404
+    assert client.delete(base).json() == {"deleted": True}
+
+
+@pytest.mark.parametrize("delete_session", [False, True])
+def test_async_export_cancellation_terminates_ffmpeg_and_cleans_up(
+    client, neutral_video, pace_export_process, delete_session,
+):
+    info = upload(client, neutral_video)
+    base = f"/api/session/{info['session_id']}"
+    assert status_events(client.get(base + "/events"))[-1]["status"] == "ready"
+    started, processes = pace_export_process(0.2)
+    created = client.post(base + "/exports", json={"in_point": 0, "out_point": 4, "cover_time": 0.5})
+    assert created.status_code == 200, created.text
+    export_id = created.json()["export_id"]
+    endpoint = base + f"/exports/{export_id}"
+    with client.app.state.sessions.borrow(info["session_id"]) as session:
+        job = session.get_export(export_id)
+    assert started.wait(5)
+    process, = processes
+    assert process.poll() is None and job.directory.is_dir()
+    if delete_session:
+        assert client.delete(base).json() == {"deleted": True}
+        assert client.get(endpoint + "/status").status_code == 404
+
+        async def wait_for_worker():
+            await asyncio.wait_for(asyncio.shield(job.task), timeout=5)
+
+        client.portal.call(wait_for_worker)
+        assert not session.work_dir.exists()
+    else:
+        async def cancel_while_streaming():
+            first_event = asyncio.Event()
+
+            async def observe_stream(scope, receive, send):
+                async def observe_body(message):
+                    await send(message)
+                    if message["type"] == "http.response.body" and message.get("more_body"):
+                        first_event.set()
+
+                await client.app(scope, receive, observe_body)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=observe_stream), base_url="http://testserver",
+            ) as http:
+                stream = asyncio.create_task(http.get(endpoint + "/events"))
+                await asyncio.wait_for(first_event.wait(), timeout=5)
+                cancelled = await asyncio.to_thread(client.delete, endpoint)
+                assert cancelled.json() == {"cancelled": True}
+                return status_events(await asyncio.wait_for(stream, timeout=5))
+
+        states = asyncio.run(cancel_while_streaming())
+        assert states[0]["status"] == "running"
+        state = states[-1]
+        assert state["status"] == state["stage"] == "cancelled"
+        assert state["filename"] is state["error"] is None
+        assert client.get(endpoint + "/status").json() == state
+        assert client.get(endpoint + "/download").status_code == 409
+        assert client.delete(endpoint).json() == {"cancelled": False}
+        assert client.delete(base).json() == {"deleted": True}
+    assert process.poll() not in (None, 0)
+    assert job.status.status == "cancelled"
+    assert not job.directory.exists()
+
+
+def test_async_export_failure_reports_error_and_cleans_up(client, session, settings, monkeypatch):
+    info, base, _ = session
+
+    def fail_render(*args, **kwargs):
+        raise ffmpeg_service.FFmpegError("synthetic export failure")
+
+    monkeypatch.setattr(ffmpeg_service, "render_clip", fail_render)
+    created = client.post(base + "/exports", json={"in_point": 0, "out_point": 1, "cover_time": 0.5})
+    assert created.status_code == 200, created.text
+    endpoint = base + f"/exports/{created.json()['export_id']}"
+    state = status_events(client.get(endpoint + "/events"))[-1]
+    assert state["status"] == state["stage"] == "error"
+    assert state["error"] == "导出失败"
+    assert client.get(endpoint + "/status").json() == state
+    assert client.get(endpoint + "/download").status_code == 409
+    assert client.delete(endpoint).json() == {"cancelled": False}
+    assert not list((settings.workspace_dir / info["session_id"] / "output").iterdir())
+
+
 @pytest.mark.parametrize(("endpoint", "body"), [
     ("preview-clip", {"in_point": -0.25, "out_point": 3}),
     ("preview-clip", {"in_point": 1, "out_point": 1}),
@@ -421,6 +724,8 @@ def test_long_video_selection_previews_and_exports_at_full_length(client, tmp_pa
     ("export", {"in_point": 0, "out_point": 4.25, "cover_time": 1}),
     ("export", {"in_point": 0, "out_point": 2, "cover_time": 2.1}),
     ("export", {"in_point": 0, "out_point": 1, "cover_time": 0, "format": "invalid"}),
+    ("exports", {"in_point": 0, "out_point": 4.25, "cover_time": 1}),
+    ("exports", {"in_point": 0, "out_point": 2, "cover_time": 2.1}),
 ])
 def test_media_validation_errors(client, session, endpoint, body):
     _, base, _ = session
@@ -431,7 +736,7 @@ def test_media_validation_errors(client, session, endpoint, body):
 
 def test_missing_session_and_lut(client):
     base = "/api/session/missing"
-    for endpoint in ("/status", "/events", "/proxy", "/thumbnails", "/thumbnails/0001.jpg"):
+    for endpoint in ("/status", "/events", "/proxy", "/thumbnails", "/thumbnails/0001.jpg", "/waveform"):
         assert client.get(base + endpoint).status_code == 404
     for endpoint in ("/preview-frame", "/preview-clip", "/export"):
         assert client.post(base + endpoint, json={"in_point": 0, "out_point": 1}).status_code == 404
@@ -479,6 +784,7 @@ def test_processing_is_nonblocking_and_reports_failure(client, source_video, mon
         assert started.wait(5)
         assert client.get("/api/health").status_code == 200
         assert client.get(base + "/proxy").status_code == 404
+        assert client.get(base + "/waveform").json() == {"peaks": []}
         assert client.get(base + "/status").json()["stage"] == "proxy"
     finally:
         proceed.set()
@@ -540,6 +846,7 @@ def test_short_silent_video_stays_small_and_supports_end_frame(client, tmp_path)
     assert info["has_audio"] is False
     base = f"/api/session/{info['session_id']}"
     assert status_events(client.get(base + "/events"))[-1]["status"] == "ready"
+    assert client.get(base + "/waveform").json() == {"peaks": []}
     assert client.get(base + "/thumbnails").json()["count"] == 1
     proxy = tmp_path / "proxy.mp4"
     proxy.write_bytes(client.get(base + "/proxy").content)
@@ -549,3 +856,77 @@ def test_short_silent_video_stays_small_and_supports_end_frame(client, tmp_path)
     assert frame.status_code == 200, frame.text
     with Image.open(BytesIO(frame.content)) as image:
         assert image.size == (320, 240)
+
+
+def test_waveform_adaptive_normalization_and_nonlinear_compression():
+    normalize = ffmpeg_service.normalize_waveform_peaks
+    assert normalize([]) == []
+    assert normalize([0, 0, 0]) == [0.0, 0.0, 0.0]
+
+    # Quiet real-world audio (peak ~0.091 full scale) adapts to 1.0 and lifts mid levels nonlinearly.
+    quiet = [0, 200, 900, 1400, 2100, 2980] * 20
+    peaks = normalize(quiet)
+    assert len(peaks) == len(quiet)
+    assert all(0 <= p <= 1 and round(p, 3) == p for p in peaks)
+    assert peaks[0] == 0.0
+    assert max(peaks) == 1.0
+    # Nonlinear compression boosts lower levels relatively more than linear scaling.
+    assert peaks[2] > 900 / 2980
+    assert peaks[1] < peaks[2] < peaks[3] < peaks[4] <= peaks[5]
+
+    # Near-silent noise floor (~-60 dBFS) stays suppressed instead of normalizing to 1.0.
+    hiss = [32] * 120
+    hiss_peaks = normalize(hiss)
+    assert 0 < max(hiss_peaks) < 0.25
+
+    # Single isolated transient spike does not crush normal speech buckets.
+    with_spike = [2600] * 119 + [32768]
+    spike_peaks = normalize(with_spike)
+    assert spike_peaks[-1] == 1.0
+    assert spike_peaks[0] > 0.3
+
+
+def test_mute_audio_strips_audio_track_in_preview_and_exports(client, session, tmp_path):
+    _, base, _ = session
+
+    preview = client.post(base + "/preview-clip", json={**CLIP, "mute_audio": True})
+    assert preview.status_code == 200, preview.text
+    preview_path = tmp_path / "muted-preview.mp4"
+    preview_path.write_bytes(preview.content)
+    assert [s["codec_type"] for s in probe(preview_path)["streams"]] == ["video"]
+
+    apple = client.post(base + "/export", json={
+        **CLIP, "cover_time": 0.5, "format": "apple", "output_name": "MutedApple", "mute_audio": True,
+    })
+    assert apple.status_code == 200, apple.text
+    with ZipFile(BytesIO(apple.content)) as archive:
+        mov = tmp_path / "MutedApple.mov"
+        mov.write_bytes(archive.read("MutedApple.mov"))
+        cover = pillow_heif.open_heif(archive.read("MutedApple.heic"))
+    mov_data = probe(mov)
+    assert [s["codec_type"] for s in mov_data["streams"]] == ["video"]
+    content_id = mov_data["format"]["tags"]["com.apple.quicktime.content.identifier"]
+    metadata = ElementTree.fromstring(cover.info["xmp"])
+    assert metadata.findtext(".//{http://ns.apple.com/namespace/1.0/}ContentIdentifier") == content_id
+
+    samsung = client.post(base + "/export", json={
+        **CLIP, "cover_time": 0.5, "format": "samsung", "output_name": "MutedSamsung", "mute_audio": True,
+    })
+    assert samsung.status_code == 200, samsung.text
+    mp4 = tmp_path / "MutedSamsung.mp4"
+    mp4.write_bytes(samsung_embedded_video(samsung.content))
+    assert [s["codec_type"] for s in probe(mp4)["streams"]] == ["video"]
+
+    created = client.post(base + "/exports", json={
+        **CLIP, "cover_time": 0.5, "format": "apple", "output_name": "MutedAsync", "mute_audio": True,
+    })
+    assert created.status_code == 200, created.text
+    export_id = created.json()["export_id"]
+    states = status_events(client.get(f"{base}/exports/{export_id}/events"))
+    assert states[-1]["status"] == "ready"
+    downloaded = client.get(f"{base}/exports/{export_id}/download")
+    assert downloaded.status_code == 200
+    with ZipFile(BytesIO(downloaded.content)) as archive:
+        async_mov = tmp_path / "MutedAsync.mov"
+        async_mov.write_bytes(archive.read("MutedAsync.mov"))
+    assert [s["codec_type"] for s in probe(async_mov)["streams"]] == ["video"]

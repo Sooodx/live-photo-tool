@@ -1,4 +1,5 @@
 import { clamp } from '../model'
+import { rec709 } from './colorMatrix'
 import type { CubeLut } from './cubeParser'
 
 const vertexSource = `#version 300 es
@@ -20,8 +21,10 @@ uniform float u_lutSize;
 uniform vec3 u_domainMin;
 uniform vec3 u_domainMax;
 uniform float u_lutIntensity;
+uniform mat3 u_colorMatrix;
 uniform float u_exposureEv;
 uniform float u_contrast;
+uniform float u_splitX;
 in vec2 v_uv;
 out vec4 fragColor;
 float tone(float c) {
@@ -29,15 +32,20 @@ float tone(float c) {
 }
 void main() {
   vec3 color = texture(u_video, v_uv).rgb;
+  vec3 original = color;
   if (!u_bypass) {
     if (u_hasLut && u_lutIntensity > 0.0001) {
       vec3 norm = clamp((color - u_domainMin) / (u_domainMax - u_domainMin), 0.0, 1.0);
       vec3 coord = (norm * (u_lutSize - 1.0) + 0.5) / u_lutSize;
       color = mix(color, texture(u_lut3d, coord).rgb, u_lutIntensity);
     }
+    color = clamp(u_colorMatrix * color, 0.0, 1.0);
     color = clamp(color * exp2(u_exposureEv), 0.0, 1.0);
     color = clamp((color - 0.5) * u_contrast + 0.5, 0.0, 1.0);
     color = vec3(tone(color.r), tone(color.g), tone(color.b));
+  }
+  if (!u_bypass && u_splitX >= 0.0 && v_uv.x < u_splitX) {
+    color = original;
   }
   fragColor = vec4(color, 1.0);
 }`
@@ -45,10 +53,12 @@ void main() {
 export interface Grade {
   lut: CubeLut | null
   intensity: number
+  colorMatrix: Float32Array
   exposure: number
   contrast: number
   curve: Uint8Array
   bypass: boolean
+  splitX: number | null
 }
 
 function compile(gl: WebGL2RenderingContext, type: number, source: string) {
@@ -90,8 +100,12 @@ function link(gl: WebGL2RenderingContext) {
 
 const uniformNames = [
   'video', 'lut3d', 'curve1d', 'bypass', 'hasLut', 'lutSize', 'domainMin', 'domainMax',
-  'lutIntensity', 'exposureEv', 'contrast',
+  'lutIntensity', 'colorMatrix', 'exposureEv', 'contrast', 'splitX',
 ] as const
+
+const HISTOGRAM_WIDTH = 96
+const HISTOGRAM_HEIGHT = 54
+const HISTOGRAM_BINS = 64
 
 export class WebGLLutRenderer {
   isWebGL2Supported = false
@@ -107,6 +121,8 @@ export class WebGLLutRenderer {
   private maxViewportWidth = 0
   private maxViewportHeight = 0
   private lutAvailable = false
+  private histogramContext?: CanvasRenderingContext2D | null
+  private readonly histogramBins = new Uint16Array(HISTOGRAM_BINS)
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -196,7 +212,8 @@ export class WebGLLutRenderer {
     return gl.getError() === gl.NO_ERROR
   }
 
-  render(video: HTMLVideoElement, grade: Grade, uploadFrame: boolean, snapshot?: HTMLCanvasElement) {
+  render(video: HTMLVideoElement, grade: Grade, uploadFrame: boolean, snapshot?: HTMLCanvasElement,
+    splitX = grade.splitX) {
     const gl = this.gl
     if (!gl || !this.isWebGL2Supported) return false
 
@@ -238,8 +255,10 @@ export class WebGLLutRenderer {
       gl.uniform3fv(this.uniforms.domainMax, grade.lut.domainMax)
     }
     gl.uniform1f(this.uniforms.lutIntensity, grade.intensity)
+    gl.uniformMatrix3fv(this.uniforms.colorMatrix, false, grade.colorMatrix)
     gl.uniform1f(this.uniforms.exposureEv, clamp(grade.exposure / 50, -3, 3))
     gl.uniform1f(this.uniforms.contrast, clamp(1 + grade.contrast / 100, 0, 2))
+    gl.uniform1f(this.uniforms.splitX, splitX ?? -1)
 
     this.resize()
     gl.drawArrays(gl.TRIANGLES, 0, 3)
@@ -250,6 +269,30 @@ export class WebGLLutRenderer {
       snapshot.getContext('2d')?.drawImage(this.canvas, 0, 0)
     }
     return true
+  }
+
+  sampleHistogram() {
+    if (this.histogramContext === undefined) {
+      const canvas = document.createElement('canvas')
+      canvas.width = HISTOGRAM_WIDTH
+      canvas.height = HISTOGRAM_HEIGHT
+      this.histogramContext = canvas.getContext('2d', { willReadFrequently: true })
+    }
+    const context = this.histogramContext
+    if (!context) return null
+
+    // Sample immediately after drawing, while the WebGL back buffer still holds the frame.
+    context.drawImage(this.canvas, 0, 0, HISTOGRAM_WIDTH, HISTOGRAM_HEIGHT)
+    const { data } = context.getImageData(0, 0, HISTOGRAM_WIDTH, HISTOGRAM_HEIGHT)
+    const bins = this.histogramBins
+    const [lr, lg, lb] = rec709
+    bins.fill(0)
+    for (let pixel = 0; pixel < data.length; pixel += 4) {
+      const luma = lr * data[pixel] + lg * data[pixel + 1] + lb * data[pixel + 2]
+      bins[Math.min(HISTOGRAM_BINS - 1, Math.floor(luma * HISTOGRAM_BINS / 256))]++
+    }
+    const max = Math.max(...bins)
+    return Uint8Array.from(bins, count => Math.round(255 * Math.pow(count / max, 0.6)))
   }
 
   private resize() {

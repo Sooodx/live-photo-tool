@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { exportPhoto, proxyUrl } from './api'
+import { getWaveform, nearestThumbnail, proxyUrl } from './api'
 import type { ColorPayload, SessionInfo, ThumbnailList } from './api'
 import { ExportDialog } from './components/ExportDialog'
 import { FallbackFrame } from './components/FallbackFrame'
@@ -8,16 +8,18 @@ import { LivePhotoControls, LivePhotoPreview } from './components/LivePhotoPrevi
 import type { LivePhase } from './components/LivePhotoPreview'
 import { Timeline } from './components/Timeline'
 import { TopBar } from './components/TopBar'
-import { AudioControl, EditingControls, VideoViewport } from './components/VideoViewport'
+import { AudioControl, EditingControls, SplitWipe, VideoViewport } from './components/VideoViewport'
 import { WorkspaceLayout } from './components/WorkspaceLayout'
+import { webglColorMatrix } from './engine/colorMatrix'
 import { buildToneCurve } from './engine/toneCurve'
 import type { Grade } from './engine/webglLutRenderer'
 import { useExactPreview } from './hooks/useExactPreview'
+import { useExport } from './hooks/useExport'
 import { useHotkeys } from './hooks/useHotkeys'
 import { useLuts } from './hooks/useLuts'
 import { useVideoRenderer } from './hooks/useVideoRenderer'
 import { useVideoScrubber } from './hooks/useVideoScrubber'
-import { clamp, isValidSelection, neutralAdjustments } from './model'
+import { clamp, cleanExportName, isValidSelection, neutralAdjustments } from './model'
 import type { Adjustments, OutputFormat, Selection, WorkspaceMode } from './model'
 
 interface WorkspaceProps {
@@ -38,37 +40,45 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
   const [adjustments, setAdjustments] = useState(neutralAdjustments)
   const [intensity, setIntensity] = useState(100)
   const [format, setFormat] = useState<OutputFormat>('apple')
-  const [name, setName] = useState(() => info.filename.replace(/\.[^.]*$/, '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120) || 'IMG_0001')
+  const [name, setName] = useState(() => cleanExportName(info.filename.replace(/\.[^.]*$/, '')))
   const [ratio, setRatio] = useState(info.width / info.height)
   const [looping, setLooping] = useState(false)
   const [comparing, setComparing] = useState(false)
+  const [splitEnabled, setSplitEnabled] = useState(false)
   const [muted, setMuted] = useState(false)
+  const [muteExport, setMuteExport] = useState(false)
   const [volume, setVolume] = useState(0.85)
-  const [exporting, setExporting] = useState(false)
   const [phase, setPhase] = useState<LivePhase>('idle')
+  const [hasPlayed, setHasPlayed] = useState(false)
   const [playingExact, setPlayingExact] = useState(false)
   const [coverReady, setCoverReady] = useState(false)
   const [exactProgress, setExactProgress] = useState(0)
+  const [waveform, setWaveform] = useState<number[]>([])
 
   const drawFrame = useRef<() => void>(() => undefined)
   const exactVideo = useRef<HTMLVideoElement>(null)
-  const exportRequest = useRef<AbortController | null>(null)
   const coverCanvas = useRef<HTMLCanvasElement>(null)
+  const splitPosition = useRef(0.5)
   const livePhase = useRef<LivePhase>('idle')
   const editTime = useRef(0)
   const frameDuration = Math.min(duration, 1 / (fps > 0 ? fps : 30))
 
   const luts = useLuts(id, notify)
-  const { exposure, contrast, highlights, shadows, whites, blacks } = adjustments
+  const exporting = useExport(id, notify)
+  const { temperature, tint, saturation, exposure, contrast, highlights, shadows, whites, blacks } = adjustments
+  const colorMatrix = useMemo(() => webglColorMatrix({ temperature, tint, saturation }), [temperature, tint, saturation])
   const curve = useMemo(() => buildToneCurve({ highlights, shadows, whites, blacks }), [highlights, shadows, whites, blacks])
+  const live = mode === 'live'
   const grade = useMemo<Grade>(() => ({
     lut: luts.active?.lut ?? null,
     intensity: intensity / 100,
+    colorMatrix,
     exposure,
     contrast,
     curve,
-    bypass: mode === 'edit' && comparing,
-  }), [luts.active, intensity, exposure, contrast, curve, mode, comparing])
+    bypass: !live && comparing,
+    splitX: !live && splitEnabled ? splitPosition.current : null,
+  }), [luts.active, intensity, colorMatrix, exposure, contrast, curve, live, comparing, splitEnabled])
 
   const color = useMemo<ColorPayload>(() => ({
     lut_id: luts.active?.id ?? '',
@@ -77,10 +87,11 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
   }), [luts.active, intensity, adjustments])
 
   const { inPoint, outPoint, coverTime } = selection
+  const lutThumbnail = nearestThumbnail(thumbnails.items, coverTime)?.url
   const range = { in_point: inPoint, out_point: outPoint, cover_time: coverTime }
   const validSelection = isValidSelection(selection, duration)
   const exportDisabled = !validSelection || luts.loading || resetting
-  const exact = useExactPreview(id, color, range, notify)
+  const exact = useExactPreview(id, color, range, muteExport, notify)
   const video = useVideoScrubber({
     duration,
     loop: looping && mode === 'edit' ? selection : null,
@@ -90,16 +101,30 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
   const { clock, ready, pause, seek, toggle, videoRef } = video
   const showingExact = phase === 'idle' ? exact.enabled : playingExact
   const playable = validSelection && !resetting && (showingExact || (ready && coverReady))
-  const renderer = useVideoRenderer(videoRef, grade)
+  const renderer = useVideoRenderer(videoRef, grade, splitPosition, !live)
   drawFrame.current = () => renderer.draw(true)
-  const { supported, capture } = renderer
+  const { supported, capture, requestDraw } = renderer
+  const fallback = supported === false
+  const toggleSplit = () => { if (supported) setSplitEnabled(enabled => !enabled) }
+  const changeSplit = useCallback((position: number) => {
+    if (splitPosition.current === position) return
+    splitPosition.current = position
+    requestDraw()
+  }, [requestDraw])
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.volume = volume
     if (exactVideo.current) exactVideo.current.volume = volume
   }, [showingExact, mode, videoRef, volume])
 
-  useEffect(() => () => exportRequest.current?.abort(), [])
+  useEffect(() => {
+    if (!hasAudio) return
+    const controller = new AbortController()
+    void getWaveform(id, controller.signal).then(peaks => {
+      if (!controller.signal.aborted) setWaveform(peaks)
+    })
+    return () => controller.abort()
+  }, [id, hasAudio])
 
   useEffect(() => {
     if (mode !== 'live' || !ready || phase !== 'idle') return
@@ -136,8 +161,9 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
     setSelection(previous => ({ ...previous, coverTime: clamp(time, previous.inPoint, previous.outPoint) }))
   }
 
-  const adjust = useCallback((key: keyof Adjustments, value: number) => {
-    setAdjustments(previous => previous[key] === value ? previous : { ...previous, [key]: value })
+  const adjust = useCallback((changes: Partial<Adjustments>) => {
+    setAdjustments(previous => Object.entries(changes).every(([key, value]) => previous[key as keyof Adjustments] === value)
+      ? previous : { ...previous, ...changes })
   }, [])
 
   const resetGrade = useCallback(() => {
@@ -161,6 +187,7 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
     if (livePhase.current !== 'starting') return
     livePhase.current = 'playing'
     setPhase('playing')
+    setHasPlayed(true)
   }
 
   function playLive() {
@@ -202,6 +229,7 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
   }
 
   useHotkeys(mode === 'edit' ? {
+    mode,
     toggle,
     step(direction, halfSecond) {
       pause()
@@ -211,35 +239,11 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
     markOut,
     markCover,
     compare: setComparing,
-  } : null)
+    toggleSplit,
+  } : { mode, play: playLive, stop: () => { if (livePhase.current !== 'idle') stopLive() } })
 
-  async function download() {
-    if (exportRequest.current || exportDisabled) return
-    const controller = new AbortController()
-    exportRequest.current = controller
-    setExporting(true)
-    const outputName = name.replace(/[^a-zA-Z0-9_-]/g, '') || 'IMG_0001'
-    try {
-      const blob = await exportPhoto(id, { ...range, ...color, format, output_name: outputName }, controller.signal)
-      if (controller.signal.aborted) return
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = format === 'apple' ? `${outputName}.zip` : `${outputName.startsWith('MV') ? '' : 'MV'}${outputName}.jpg`
-      document.body.append(link)
-      link.click()
-      link.remove()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      notify('导出完成，下载已开始')
-    } catch (error) {
-      if (!controller.signal.aborted) notify(error instanceof Error ? error.message : '导出失败', true)
-    } finally {
-      if (exportRequest.current === controller) exportRequest.current = null
-      if (!controller.signal.aborted) setExporting(false)
-    }
-  }
-
-  const audio = <AudioControl muted={muted} volume={volume} hasAudio={hasAudio}
+  const effectiveMuted = muted || (live && muteExport)
+  const audio = <AudioControl muted={muted} volume={volume} hasAudio={hasAudio} exportMuted={live && muteExport}
     onMute={() => {
       if (!muted && volume === 0) {
         setVolume(0.85)
@@ -249,13 +253,11 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
       }
     }}
     onVolume={next => { setVolume(next); setMuted(false) }} />
-  const live = mode === 'live'
-  const fallback = supported === false
   const fallbackFrame = fallback && ready && !comparing && (live ? !showingExact : !video.playing)
     ? <FallbackFrame sessionId={id} clock={clock} lockedTime={live ? coverTime : undefined} color={color} /> : null
   const exactMedia = live && showingExact && exact.clipUrl ? (
     <video ref={exactVideo} className={`exact-video ${phase === 'playing' ? 'is-animated' : ''}`}
-      src={exact.clipUrl} playsInline preload="auto" muted={muted}
+      src={exact.clipUrl} playsInline preload="auto" muted={effectiveMuted}
       onLoadedMetadata={event => { event.currentTarget.volume = volume }}
       onPlaying={beginAnimation} onEnded={stopLive}
       onError={() => {
@@ -272,39 +274,48 @@ export function Workspace({ info, thumbnails, resetting, onReset, notify }: Work
   return (
     <>
       <TopBar info={info} mode={mode} onMode={changeMode} onReset={onReset} resetting={resetting}
-        actions={<ExportDialog format={format} name={name} exporting={exporting}
-          disabled={exportDisabled} onFormat={setFormat} onName={setName} onExport={() => { void download() }} />} />
+        actions={<ExportDialog format={format} name={name} width={info.width} height={info.height} duration={outPoint - inPoint}
+          hasAudio={hasAudio} muteAudio={muteExport}
+          lutName={luts.list.find(lut => lut.id === luts.active?.id)?.name ?? '原片'}
+          adjusted={Object.values(adjustments).some(value => value !== 0)} progress={exporting.progress}
+          cancelling={exporting.cancelling} error={exporting.error}
+          disabled={exportDisabled} onFormat={setFormat} onName={setName} onMuteAudio={setMuteExport} onCancel={exporting.cancel}
+          onExport={() => exporting.start({ ...range, ...color, format, output_name: cleanExportName(name), mute_audio: muteExport })} />} />
       <main className="workspace">
         <WorkspaceLayout live={live}
           preview={<VideoViewport info={info} clock={clock} canvasRef={renderer.canvasRef}
             ratio={ratio} live={live} animated={phase === 'playing'} fallback={fallback} comparing={!live && comparing}
             ready={ready || (live && showingExact)}
             video={<video ref={videoRef} className="proxy-video" src={proxyUrl(id)}
-              crossOrigin="anonymous" playsInline preload="auto" muted={muted}
+              crossOrigin="anonymous" playsInline preload="auto" muted={effectiveMuted}
               onLoadedMetadata={event => {
                 const { videoWidth, videoHeight } = event.currentTarget
                 if (videoHeight) setRatio(videoWidth / videoHeight)
               }} />}
             overlay={live ? (
-              <LivePhotoPreview selection={selection} format={format} clock={clock} phase={phase}
+              <LivePhotoPreview selection={selection} format={format} clock={clock} phase={phase} hasPlayed={hasPlayed}
                 coverRef={coverCanvas} coverReady={coverReady} exactCover={showingExact ? exact.coverUrl : undefined}
                 fallbackFrame={fallbackFrame} exactMedia={exactMedia} exactProgress={showingExact ? exactProgress : null}
                 playable={playable} onPlay={playLive} onStop={stopLive} />
-            ) : fallbackFrame}
+            ) : supported && splitEnabled && ready ? <SplitWipe initialPosition={splitPosition.current}
+              comparing={comparing} onChange={changeSplit} /> : fallbackFrame}
             controls={live ? (
-              <LivePhotoControls phase={phase} exact={showingExact} available={exact.available} busy={exact.busy}
+              <LivePhotoControls phase={phase} format={format} onFormat={setFormat}
+                exact={showingExact} available={exact.available} busy={exact.busy}
                 validationDisabled={exportDisabled || phase !== 'idle'}
                 playable={playable} onPlay={playLive} onStop={stopLive}
                 onValidate={() => { void exact.validate() }} onExact={changeExact} audio={audio} />
             ) : (
               <EditingControls playing={video.playing} ready={ready} looping={looping} comparing={comparing}
+                split={splitEnabled} onSplit={supported ? toggleSplit : undefined}
                 onToggle={toggle} onLoop={() => setLooping(!looping)} onCompare={setComparing} onCover={markCover} audio={audio} />
             )} />}
-          timeline={<Timeline hidden={live} selection={selection} thumbnails={thumbnails} duration={duration}
-            frameDuration={frameDuration} clock={clock} onChange={updateSelection} onScrub={seek} onDragStart={pause} />}
+          timeline={<Timeline hidden={live} selection={selection} thumbnails={thumbnails} waveform={waveform}
+            hasAudio={hasAudio} muteExport={muteExport} onToggleMuteExport={() => setMuteExport(current => !current)}
+            duration={duration} frameDuration={frameDuration} clock={clock} onChange={updateSelection} onScrub={seek} onDragStart={pause} />}
           grading={<GradingPanel luts={luts.list} selectedId={luts.requestedId} intensity={intensity} adjustments={adjustments}
-            curve={curve} lutLoading={luts.loading} lutUploading={luts.uploading}
-            onSelect={id => { void luts.select(id) }} onUpload={file => { void luts.upload(file) }}
+            curve={curve} histogram={renderer.histogram} thumbnail={lutThumbnail} lutLoading={luts.loading} lutUploading={luts.uploading}
+            loadCube={luts.loadPreview} onSelect={luts.select} onUpload={luts.upload} onRemove={luts.remove}
             onIntensity={setIntensity} onAdjust={adjust} onReset={resetGrade} />} />
       </main>
     </>

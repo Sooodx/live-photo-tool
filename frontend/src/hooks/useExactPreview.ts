@@ -9,9 +9,9 @@ interface FrameRange {
   cover_time: number
 }
 
-export function useExactPreview(sessionId: string, color: ColorPayload, range: FrameRange,
+export function useExactPreview(sessionId: string, color: ColorPayload, range: FrameRange, muteAudio: boolean,
   notify: (message: string, isError?: boolean) => void) {
-  const key = JSON.stringify({ color, range })
+  const key = JSON.stringify({ color, range, muteAudio })
   const [result, setResult] = useState<{ key: string; clip: Blob; cover: Blob }>()
   const [enabledKey, setEnabledKey] = useState<string>()
   const [busyKey, setBusyKey] = useState<string>()
@@ -41,7 +41,7 @@ export function useExactPreview(sessionId: string, color: ColorPayload, range: F
     setBusyKey(key)
     try {
       const [clip, cover] = await Promise.all([
-        previewClip(sessionId, { ...color, in_point: range.in_point, out_point: range.out_point }, signal),
+        previewClip(sessionId, { ...color, in_point: range.in_point, out_point: range.out_point, mute_audio: muteAudio }, signal),
         previewFrame(sessionId, { ...color, time: range.cover_time }, signal),
       ])
       if (!signal.aborted) {

@@ -33,6 +33,18 @@ export interface ThumbnailList {
   items: Thumbnail[]
 }
 
+export function nearestThumbnail(items: Thumbnail[], time: number): Thumbnail | undefined {
+  let low = 0
+  let high = items.length - 1
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (items[middle].time < time) low = middle + 1
+    else high = middle
+  }
+  if (low > 0 && time - items[low - 1].time < items[low].time - time) return items[low - 1]
+  return items[low]
+}
+
 export interface LutInfo {
   id: string
   name: string
@@ -67,15 +79,27 @@ export interface ColorPayload {
 interface ClipPayload extends ColorPayload {
   in_point: number
   out_point: number
+  mute_audio?: boolean
 }
 
-interface ExportPayload extends ClipPayload {
+export interface ExportPayload extends ClipPayload {
   cover_time: number
   format: OutputFormat
   output_name: string
 }
 
+export interface ExportJobStatus {
+  export_id: string
+  status: 'running' | 'ready' | 'error' | 'cancelled'
+  progress: number
+  stage: 'video' | 'cover' | 'package' | 'ready' | 'error' | 'cancelled'
+  filename: string | null
+  error: string | null
+}
+
 const sessionPath = (id: string) => `/api/session/${encodeURIComponent(id)}`
+const exportsPath = (id: string) => `${sessionPath(id)}/exports`
+const exportPath = (id: string, exportId: string) => `${exportsPath(id)}/${encodeURIComponent(exportId)}`
 export const proxyUrl = (id: string) => `${sessionPath(id)}/proxy`
 
 function errorMessage(body: unknown, statusText: string) {
@@ -142,43 +166,48 @@ export function uploadVideo(file: File, onProgress: (progress: number) => void, 
   })
 }
 
-export function waitForSession(id: string, onStatus: (status: SessionStatus) => void, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
+function watchStatus<T>(path: string, matches: (status: T) => boolean, terminal: (status: T) => boolean,
+  onStatus: (status: T) => void, signal: AbortSignal) {
+  return new Promise<T>((resolve, reject) => {
     if (signal.aborted) {
       reject(signal.reason)
       return
     }
 
-    const path = sessionPath(id)
     let stream: EventSource | undefined
     let timer: number | undefined
     let settled = false
     let polling = false
     let pollFailures = 0
-    const finish = (error?: unknown) => {
+    const cleanup = () => {
       if (settled) return
       settled = true
       stream?.close()
       window.clearTimeout(timer)
       signal.removeEventListener('abort', abort)
-      if (error) reject(error)
-      else resolve()
     }
-    const abort = () => finish(signal.reason ?? new DOMException('会话已取消', 'AbortError'))
+    const fail = (error: unknown) => {
+      if (settled) return
+      cleanup()
+      reject(error)
+    }
+    const abort = () => fail(signal.reason ?? new DOMException('操作已取消', 'AbortError'))
 
-    const update = (status: SessionStatus) => {
-      if (settled || status.session_id !== id) return
+    const update = (status: T) => {
+      if (settled || !matches(status)) return
       onStatus(status)
-      if (status.status === 'ready') finish()
-      if (status.status === 'error') finish(new Error(status.error || '无法生成视频代理或缩略图'))
+      if (terminal(status)) {
+        cleanup()
+        resolve(status)
+      }
     }
 
     const poll = async () => {
       try {
-        update(await json<SessionStatus>(`${path}/status`, { signal }))
+        update(await json<T>(`${path}/status`, { signal }))
         pollFailures = 0
       } catch (error) {
-        if (++pollFailures >= 3) finish(error)
+        if (++pollFailures >= 3) fail(error)
       }
       if (!settled) timer = window.setTimeout(poll, 1200)
     }
@@ -198,8 +227,8 @@ export function waitForSession(id: string, onStatus: (status: SessionStatus) => 
         return
       }
       try {
-        const status = JSON.parse(data) as SessionStatus
-        if (!['processing', 'ready', 'error'].includes(status?.status)) return
+        const status = JSON.parse(data) as T
+        if (!matches(status)) return
         update(status)
         if (!settled) {
           window.clearTimeout(timer)
@@ -227,8 +256,19 @@ export function waitForSession(id: string, onStatus: (status: SessionStatus) => 
   })
 }
 
+export async function waitForSession(id: string, onStatus: (status: SessionStatus) => void, signal: AbortSignal) {
+  const status = await watchStatus(sessionPath(id),
+    status => status?.session_id === id && ['processing', 'ready', 'error'].includes(status.status),
+    status => status.status !== 'processing', onStatus, signal)
+  if (status.status === 'error') throw new Error(status.error || '无法生成视频代理或缩略图')
+}
+
 export const getThumbnails = (id: string, signal: AbortSignal) =>
   json<ThumbnailList>(`${sessionPath(id)}/thumbnails`, { signal })
+
+export const getWaveform = (id: string, signal: AbortSignal) =>
+  json<{ peaks: number[] }>(`${sessionPath(id)}/waveform`, { signal })
+    .then(result => Array.isArray(result?.peaks) ? result.peaks : [], () => [])
 
 export const getLuts = (signal: AbortSignal) =>
   json<{ luts: LutInfo[] }>('/api/luts', { signal })
@@ -242,6 +282,9 @@ export function uploadLut(file: File, signal: AbortSignal) {
   return json<UploadedLut>('/api/luts/upload', { method: 'POST', body, signal })
 }
 
+export const deleteLut = (id: string, signal?: AbortSignal) =>
+  json<{ deleted: boolean }>(`/api/luts/${encodeURIComponent(id)}`, { method: 'DELETE', signal })
+
 export const previewFrame = (id: string, body: ColorPayload & { time: number }, signal?: AbortSignal) =>
   postBlob(`${sessionPath(id)}/preview-frame`, body, signal)
 
@@ -250,6 +293,25 @@ export const previewClip = (id: string, body: ClipPayload, signal?: AbortSignal)
 
 export const exportPhoto = (id: string, body: ExportPayload, signal: AbortSignal) =>
   postBlob(`${sessionPath(id)}/export`, body, signal)
+
+export const startExport = (id: string, body: ExportPayload, signal: AbortSignal) =>
+  json<{ export_id: string; status: 'running' }>(exportsPath(id), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  })
+
+export const waitForExport = (id: string, exportId: string, onStatus: (status: ExportJobStatus) => void, signal: AbortSignal) =>
+  watchStatus(exportPath(id, exportId),
+    status => status?.export_id === exportId && ['running', 'ready', 'error', 'cancelled'].includes(status.status),
+    status => status.status !== 'running', onStatus, signal)
+
+export const downloadExport = (id: string, exportId: string, signal: AbortSignal) =>
+  request(`${exportPath(id, exportId)}/download`, { signal }).then(response => response.blob())
+
+export const cancelExport = (id: string, exportId: string) =>
+  json<{ cancelled: boolean }>(exportPath(id, exportId), { method: 'DELETE' })
 
 export const deleteSession = (id: string) =>
   json<{ deleted: boolean }>(sessionPath(id), { method: 'DELETE' })

@@ -1,9 +1,9 @@
-import { useSyncExternalStore } from 'react'
-import type { CSSProperties, ReactNode, RefObject } from 'react'
-import { Aperture, Columns2, Film, Pause, Play, Repeat2, RotateCcw, Volume2, VolumeX } from 'lucide-react'
+import { useRef, useState, useSyncExternalStore } from 'react'
+import type { CSSProperties, PointerEvent, ReactNode, RefObject } from 'react'
+import { Aperture, ChevronsLeftRight, Columns2, Film, Pause, Play, Repeat2, RotateCcw, Split, Volume2, VolumeX } from 'lucide-react'
 import type { SessionInfo } from '../api'
 import type { VideoClock } from '../hooks/useVideoScrubber'
-import { timecode } from '../model'
+import { clamp, timecode } from '../model'
 
 interface ViewportProps {
   info: SessionInfo
@@ -54,38 +54,103 @@ export function VideoViewport({
   )
 }
 
+export function SplitWipe({ initialPosition, comparing, onChange }: {
+  initialPosition: number
+  comparing: boolean
+  onChange: (position: number) => void
+}) {
+  const [position, setPosition] = useState(initialPosition)
+  const wipe = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ pointer: number; origin: number; start: number; width: number } | null>(null)
+
+  function update(value: number) {
+    const next = clamp(value, 0, 1)
+    setPosition(next)
+    onChange(next)
+  }
+
+  function move(event: PointerEvent<HTMLDivElement>) {
+    const active = drag.current
+    if (active?.pointer !== event.pointerId) return
+    update(active.start + (event.clientX - active.origin) / active.width)
+  }
+
+  function end(event: PointerEvent<HTMLDivElement>) {
+    if (drag.current?.pointer !== event.pointerId) return
+    if (event.type === 'pointerup') move(event)
+    drag.current = null
+  }
+
+  const percent = Math.round(position * 100)
+  return (
+    <div className="split-wipe" ref={wipe} data-comparing={comparing || undefined}
+      style={{ '--split-x': `${position * 100}%` } as CSSProperties}>
+      <span className="split-label split-original">原片</span>
+      <span className="split-label split-graded">调色后</span>
+      <div className="split-line" aria-hidden="true" />
+      <div className="split-handle" role="slider" tabIndex={0} aria-label="分屏对比分割线"
+        aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-valuetext={`${percent}%`}
+        onPointerDown={event => {
+          if (event.button !== 0 || drag.current || !wipe.current?.clientWidth) return
+          event.preventDefault()
+          event.currentTarget.focus({ preventScroll: true })
+          event.currentTarget.setPointerCapture(event.pointerId)
+          drag.current = {
+            pointer: event.pointerId, origin: event.clientX, start: position, width: wipe.current.clientWidth,
+          }
+        }}
+        onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}
+        onKeyDown={event => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+          event.preventDefault()
+          event.stopPropagation()
+          const step = event.shiftKey ? 0.1 : 0.02
+          if (event.key === 'Home') update(0)
+          else if (event.key === 'End') update(1)
+          else update(position + (event.key === 'ArrowLeft' ? -step : step))
+        }}>
+        <ChevronsLeftRight size={19} aria-hidden="true" />
+      </div>
+    </div>
+  )
+}
+
 function MediaTime({ clock, duration }: { clock: VideoClock; duration: number }) {
   const time = useSyncExternalStore(clock.subscribe, clock.read)
   return <span className="time-readout">{timecode(time)} <span>/ {timecode(duration)}</span></span>
 }
 
-export function AudioControl({ muted, volume, hasAudio, onMute, onVolume }: {
+export function AudioControl({ muted, volume, hasAudio, exportMuted = false, onMute, onVolume }: {
   muted: boolean
   volume: number
   hasAudio: boolean
+  exportMuted?: boolean
   onMute: () => void
   onVolume: (value: number) => void
 }) {
-  const label = !hasAudio ? '视频无音轨' : muted || volume === 0 ? '开启声音' : '静音'
+  const unavailable = !hasAudio || exportMuted
+  const label = !hasAudio ? '视频无音轨' : exportMuted ? '已开启静音导出' : muted || volume === 0 ? '开启声音' : '静音'
   return (
     <div className="audio-control">
-      <button className="icon-button" aria-label={label} title={label} aria-pressed={muted} onClick={onMute} disabled={!hasAudio}>
-        {muted || volume === 0 || !hasAudio ? <VolumeX size={18} /> : <Volume2 size={18} />}
+      <button className="icon-button" aria-label={label} title={label} aria-pressed={muted || exportMuted} onClick={onMute} disabled={unavailable}>
+        {muted || volume === 0 || unavailable ? <VolumeX size={18} /> : <Volume2 size={18} />}
       </button>
-      <input type="range" min={0} max={1} step={0.05} value={muted ? 0 : volume} aria-label="音量"
-        disabled={!hasAudio} onChange={event => onVolume(event.currentTarget.valueAsNumber)} />
+      <input type="range" min={0} max={1} step={0.05} value={muted || exportMuted ? 0 : volume} aria-label="音量"
+        disabled={unavailable} onChange={event => onVolume(event.currentTarget.valueAsNumber)} />
     </div>
   )
 }
 
-export function EditingControls({ playing, ready, looping, comparing, onToggle, onLoop, onCompare, onCover, audio }: {
+export function EditingControls({ playing, ready, looping, comparing, split, onToggle, onLoop, onCompare, onSplit, onCover, audio }: {
   playing: boolean
   ready: boolean
   looping: boolean
   comparing: boolean
+  split: boolean
   onToggle: () => void
   onLoop: () => void
   onCompare: (compare: boolean) => void
+  onSplit?: () => void
   onCover: () => void
   audio: ReactNode
 }) {
@@ -118,6 +183,8 @@ export function EditingControls({ playing, ready, looping, comparing, onToggle, 
           }}>
           <Columns2 size={15} /> <span>按住对比原片</span>
         </button>
+        {onSplit && <button className="small-button" title="分屏对比 · V" aria-label="分屏对比" aria-pressed={split}
+          onClick={onSplit}><Split size={15} /> <span>分屏对比</span></button>}
         <button className="small-button" title="设为封面 · C" aria-label="设为封面" onClick={onCover}>
           <Aperture size={15} /> <span>设为封面</span>
         </button>

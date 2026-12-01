@@ -1,6 +1,7 @@
-import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties, KeyboardEvent, PointerEvent } from 'react'
-import { ArrowRight, AudioLines, Diamond, ZoomIn, ZoomOut } from 'lucide-react'
+import { ArrowRight, AudioLines, Diamond, Volume2, VolumeX, ZoomIn, ZoomOut } from 'lucide-react'
+import { nearestThumbnail } from '../api'
 import type { Thumbnail, ThumbnailList } from '../api'
 import type { VideoClock } from '../hooks/useVideoScrubber'
 import { clamp, timecode } from '../model'
@@ -12,6 +13,10 @@ interface TimelineProps {
   hidden: boolean
   selection: Selection
   thumbnails: ThumbnailList
+  waveform: number[]
+  hasAudio: boolean
+  muteExport: boolean
+  onToggleMuteExport: () => void
   duration: number
   frameDuration: number
   clock: VideoClock
@@ -47,17 +52,18 @@ function dragSelection(mode: Exclude<DragMode, 'scrub'>, time: number, delta: nu
 
 const percent = (time: number, duration: number) => `${(time / duration) * 100}%`
 
-function nearest(items: Thumbnail[], time: number) {
-  let low = 0
-  let high = items.length - 1
-  while (low < high) {
-    const middle = (low + high) >>> 1
-    if (items[middle].time < time) low = middle + 1
-    else high = middle
-  }
-  if (low > 0 && time - items[low - 1].time < items[low].time - time) return items[low - 1]
-  return items[low]
-}
+const Waveform = memo(function Waveform({ peaks, muted }: { peaks: number[]; muted: boolean }) {
+  if (!peaks.length) return null
+  // One symmetric outline scales with the filmstrip at every zoom level.
+  const amplitudes = peaks.map(peak => clamp(peak, 0, 1) * 12)
+  const top = amplitudes.map((amplitude, index) => `L${index + 0.5} ${13 - amplitude}`).join('')
+  const bottom = amplitudes.map((amplitude, index) => `L${index + 0.5} ${13 + amplitude}`).reverse().join('')
+  return (
+    <svg className={`timeline-waveform ${muted ? 'is-muted' : ''}`} viewBox={`0 0 ${peaks.length} 26`} preserveAspectRatio="none" aria-hidden="true">
+      <path d={`M0 13${top}L${peaks.length} 13${bottom}Z`} vectorEffect="non-scaling-stroke" />
+    </svg>
+  )
+})
 
 const Filmstrip = memo(function Filmstrip({ items, duration, width, scroll, viewport }: {
   items: Thumbnail[]
@@ -74,7 +80,7 @@ const Filmstrip = memo(function Filmstrip({ items, duration, width, scroll, view
     <div className="filmstrip" aria-hidden="true">
       {items.length > 0 && Array.from({ length: Math.max(0, last - first) }, (_, index) => {
         const tile = first + index
-        const thumb = nearest(items, (tile + 0.5) / count * duration)
+        const thumb = nearestThumbnail(items, (tile + 0.5) / count * duration)!
         return (
           <img key={tile} src={thumb.url} alt="" decoding="async" draggable={false}
             style={{ left: `${tile / count * 100}%`, width: `${100 / count}%` }} />
@@ -123,15 +129,27 @@ interface Drag {
 }
 
 export const Timeline = memo(function Timeline({
-  hidden, selection, thumbnails, duration, frameDuration, clock, onChange, onScrub, onDragStart,
+  hidden, selection, thumbnails, waveform, hasAudio, muteExport, onToggleMuteExport, duration, frameDuration, clock, onChange, onScrub, onDragStart,
 }: TimelineProps) {
   const root = useRef<HTMLDivElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
   const drag = useRef<Drag | null>(null)
   const autoScroll = useRef<number | undefined>(undefined)
   const [zoom, setZoom] = useState(1)
+  const zoomRef = useRef(1)
   const [view, setView] = useState({ width: 1, viewport: 1, scroll: 0 })
   const { inPoint, outPoint, coverTime } = selection
+  const seconds = outPoint - inPoint
+
+  const zoomAround = useCallback((next: number, at: number, anchor: number) => {
+    const element = scroller.current
+    const track = root.current
+    if (!element || !track || next === zoomRef.current) return
+    zoomRef.current = next
+    track.style.width = `${next * 100}%`
+    element.scrollLeft = at * track.clientWidth - anchor
+    setZoom(next)
+  }, [])
 
   useEffect(() => {
     const element = scroller.current!
@@ -152,6 +170,23 @@ export const Timeline = memo(function Timeline({
     observer.observe(element)
     observer.observe(track)
     element.addEventListener('scroll', queue, { passive: true })
+    const wheel = (event: WheelEvent) => {
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 :
+        event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? element.clientWidth : 1
+      const delta = event.deltaY * unit
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault()
+        if (!track.clientWidth) return
+        const anchor = clamp(event.clientX - element.getBoundingClientRect().left, 0, element.clientWidth)
+        const at = (element.scrollLeft + anchor) / track.clientWidth
+        zoomAround(clamp(zoomRef.current * Math.exp(-delta * 0.0025), 1, 8), at, anchor)
+      } else if (!event.altKey && !event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        const scroll = element.scrollLeft
+        element.scrollLeft += delta
+        if (element.scrollLeft !== scroll) event.preventDefault()
+      }
+    }
+    element.addEventListener('wheel', wheel, { passive: false })
     const unsubscribe = clock.subscribe(() => {
       if (drag.current || element.clientWidth >= track.clientWidth) return
       const x = clock.read() / duration * track.clientWidth
@@ -164,10 +199,11 @@ export const Timeline = memo(function Timeline({
       unsubscribe()
       observer.disconnect()
       element.removeEventListener('scroll', queue)
+      element.removeEventListener('wheel', wheel)
       if (frame !== undefined) cancelAnimationFrame(frame)
       if (autoScroll.current !== undefined) cancelAnimationFrame(autoScroll.current)
     }
-  }, [clock, duration])
+  }, [clock, duration, zoomAround])
 
   function timeAt(clientX: number) {
     const element = scroller.current!
@@ -249,10 +285,14 @@ export const Timeline = memo(function Timeline({
     const width = root.current!.clientWidth
     const at = clock.read() / duration
     const anchor = clamp(at * width - element.scrollLeft, 0, element.clientWidth)
-    setZoom(next)
-    requestAnimationFrame(() => {
-      element.scrollLeft = at * (root.current?.clientWidth ?? width) - anchor
-    })
+    zoomAround(next, at, anchor)
+  }
+
+  function applyPreset(preset: number) {
+    const start = Math.min(inPoint, Math.max(0, duration - preset))
+    const end = Math.min(duration, start + preset)
+    onDragStart()
+    onChange({ inPoint: start, outPoint: end, coverTime: clamp(coverTime, start, end) }, start)
   }
 
   return (
@@ -264,33 +304,56 @@ export const Timeline = memo(function Timeline({
             <span className="summary-range">
               {timecode(inPoint)}<ArrowRight size={13} aria-hidden="true" /><span className="sr-only">至</span>{timecode(outPoint)}
             </span>
-            <span className="duration-label">{(outPoint - inPoint).toFixed(2)} s</span>
+            <span className="duration-label">{seconds.toFixed(2)} s</span>
+            {seconds > 3.05 && <span className="duration-warning"
+              title="iOS / 安卓相册动态照片建议时长为 1.5–3.0 秒，过长可能影响相册自动播放动效">
+              &gt; 3s
+            </span>}
             <span className="summary-cover">封面 <span>{timecode(coverTime)}</span></span>
           </div>
         </div>
         <div className="timeline-tools">
+          {hasAudio && (
+            <button
+              className="small-button timeline-mute"
+              type="button"
+              aria-pressed={muteExport}
+              title={muteExport ? '导出时将移除音轨，点击恢复保留原声' : '点击开启静音导出（导出时移除音轨）'}
+              onClick={onToggleMuteExport}
+            >
+              {muteExport ? <VolumeX size={13} aria-hidden="true" /> : <Volume2 size={13} aria-hidden="true" />}
+              <span>{muteExport ? '静音导出' : '保留音轨'}</span>
+            </button>
+          )}
+          <div className="timeline-presets" role="group" aria-label="选区时长预设">
+            {[1.5, 3].map(preset => <button className="small-button" type="button" key={preset}
+              title={`将选区设为 ${preset.toFixed(1)} 秒`} onClick={() => applyPreset(preset)}>{preset.toFixed(1)}s</button>)}
+          </div>
           <label className="zoom-control">
             <ZoomOut size={15} aria-hidden="true" />
-            <input aria-label="时间轴缩放" type="range" min={1} max={8} step={0.25} value={zoom}
+            <input aria-label="时间轴缩放" type="range" min={1} max={8} step={0.01} value={zoom}
               onChange={event => changeZoom(event.currentTarget.valueAsNumber)} />
             <ZoomIn size={15} aria-hidden="true" />
-            <output>{zoom.toFixed(zoom % 1 === 0 ? 0 : 2).replace(/0$/, '')}×</output>
+            <output>{Number(zoom.toFixed(2))}×</output>
           </label>
         </div>
       </header>
       <div className="timeline-scroll" ref={scroller}>
         <div
-          className="timeline-track" ref={root} style={{ width: `${zoom * 100}%` }}
+          className="timeline-track" ref={root}
           onPointerDown={start} onPointerMove={move} onPointerUp={end}
           onPointerCancel={end} onLostPointerCapture={end}
         >
           <Ruler duration={duration} {...view} />
           <Filmstrip items={thumbnails.items} duration={duration} {...view} />
+          <Waveform peaks={waveform} muted={muteExport} />
+          <div className="filmstrip-mask" aria-hidden="true" style={{ left: 0, width: percent(inPoint, duration) }} />
+          <div className="filmstrip-mask" aria-hidden="true" style={{ right: 0, width: percent(duration - outPoint, duration) }} />
           <div className="clip-selection" style={{ left: percent(inPoint, duration), width: percent(outPoint - inPoint, duration) }}>
             <div className="selection-outline" />
             <div className="selection-body" data-drag="window" title="拖动移动选区">
               <span className="selection-duration">
-                {(outPoint - inPoint).toFixed(2)} s
+                {seconds.toFixed(2)} s
               </span>
             </div>
             <button className="trim-handle trim-in" data-drag="in" aria-label="入点"

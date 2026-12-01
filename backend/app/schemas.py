@@ -47,6 +47,10 @@ class ThumbnailsResponse(BaseModel):
     items: list[ThumbnailItem]
 
 
+class WaveformResponse(BaseModel):
+    peaks: list[float]
+
+
 class BuiltinLutDetails(BaseModel):
     input_color_space: str
     upstream: str
@@ -79,6 +83,9 @@ class LutUploadResponse(BaseModel):
 
 
 class Adjustments(BaseModel):
+    temperature: FiniteFloat = 0
+    tint: FiniteFloat = 0
+    saturation: FiniteFloat = 0
     exposure: FiniteFloat = 0
     contrast: FiniteFloat = 0
     highlights: FiniteFloat = 0
@@ -105,12 +112,33 @@ class PreviewFrameRequest(GradeRequest):
 class PreviewClipRequest(GradeRequest):
     in_point: FiniteFloat
     out_point: FiniteFloat
+    mute_audio: bool = False
 
 
 class ExportRequest(PreviewClipRequest):
     cover_time: FiniteFloat
     format: Literal["apple", "samsung"] = "apple"
     output_name: str = "IMG_0001"
+
+
+class ExportCreateResponse(BaseModel):
+    export_id: str
+    status: Literal["running"] = "running"
+
+
+class ExportJobStatus(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    export_id: str
+    status: Literal["running", "ready", "error", "cancelled"] = "running"
+    progress: int = Field(default=0, ge=0, le=100)
+    stage: Literal["video", "cover", "package", "ready", "error", "cancelled"] = "video"
+    filename: str | None = None
+    error: str | None = None
+
+
+class CancelExportResponse(BaseModel):
+    cancelled: bool
 
 
 class DeleteResponse(BaseModel):

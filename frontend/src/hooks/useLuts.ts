@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { getLuts, getRawLut, uploadLut } from '../api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { deleteLut, getLuts, getRawLut, uploadLut } from '../api'
 import type { LutInfo } from '../api'
 import { parseCube } from '../engine/cubeParser'
 import type { CubeLut } from '../engine/cubeParser'
@@ -36,13 +36,14 @@ function createLutLoader(signal: AbortSignal) {
     cache.clear()
   }, { once: true })
 
-  const parse = (source: string) => new Promise<CubeLut>((resolve, reject) => {
+  const parse = (source: string, background = false) => new Promise<CubeLut>((resolve, reject) => {
     if (signal.aborted) {
       reject(signal.reason)
       return
     }
     if (!worker) {
-      resolve(parseCube(source))
+      if (background) reject(new Error('LUT 预览暂不可用'))
+      else resolve(parseCube(source))
       return
     }
     const id = ++requestId
@@ -50,10 +51,10 @@ function createLutLoader(signal: AbortSignal) {
     worker.postMessage({ id, source })
   })
 
-  const load = (url: string) => {
+  const load = (url: string, background = false) => {
     const cached = cache.get(url)
     if (cached) return cached
-    const result = getRawLut(url, signal).then(parse)
+    const result = getRawLut(url, signal).then(source => parse(source, background))
     cache.set(url, result)
     void result.catch(() => {
       if (cache.get(url) === result) cache.delete(url)
@@ -61,29 +62,43 @@ function createLutLoader(signal: AbortSignal) {
     return result
   }
 
-  return { parse, load, remember: (url: string, lut: CubeLut) => cache.set(url, Promise.resolve(lut)) }
+  return {
+    parse, load,
+    loadPreview: (url: string) => cache.get(url) ?? (worker ? load(url, true) : undefined),
+    remember: (url: string, lut: CubeLut) => cache.set(url, Promise.resolve(lut)),
+    forget: (url: string) => cache.delete(url),
+  }
 }
+
+type ActiveLut = { id: string; lut: CubeLut }
 
 export function useLuts(sessionId: string, notify: (message: string, isError?: boolean) => void) {
   const [list, setList] = useState<LutInfo[]>([])
   const [requestedId, setRequestedId] = useState('')
-  const [active, setActive] = useState<{ id: string; lut: CubeLut } | null>(null)
+  const [active, setActive] = useState<ActiveLut | null>(null)
+  const selection = useRef<{ requested: string; active: ActiveLut | null }>({ requested: '', active: null })
   const [uploading, setUploading] = useState(false)
   const [loading, setLoading] = useState(false)
   const generation = useRef(0)
-  const context = useRef<{ signal: AbortSignal; loader: ReturnType<typeof createLutLoader> } | null>(null)
+  const context = useRef<{
+    signal: AbortSignal
+    loader: ReturnType<typeof createLutLoader>
+    deleting: Set<string>
+    deleted: Set<string>
+  } | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
     const loader = createLutLoader(signal)
-    context.current = { signal, loader }
+    const deleted = new Set<string>()
+    context.current = { signal, loader, deleting: new Set(), deleted }
 
     void getLuts(signal).then(({ luts }) => {
       if (signal.aborted) return
       setList(previous => {
         const ids = new Set(luts.map(lut => lut.id))
-        return [...luts, ...previous.filter(lut => !ids.has(lut.id))]
+        return [...luts.filter(lut => !deleted.has(lut.id)), ...previous.filter(lut => !ids.has(lut.id))]
       })
     }).catch(error => {
       if (!signal.aborted) notify(error instanceof Error ? error.message : '无法加载 LUT 列表', true)
@@ -95,14 +110,16 @@ export function useLuts(sessionId: string, notify: (message: string, isError?: b
     }
   }, [sessionId, notify])
 
-  async function select(id: string, entry = list.find(lut => lut.id === id)) {
+  const select = useCallback(async (id: string, entry = list.find(lut => lut.id === id)) => {
     const current = context.current
-    if (!current) return
+    if (!current || current.deleting.has(id) || current.deleted.has(id)) return
     const revision = ++generation.current
+    selection.current.requested = id
     setRequestedId(id)
 
     if (!entry) {
       setLoading(false)
+      selection.current.active = null
       setActive(null)
       return
     }
@@ -110,17 +127,44 @@ export function useLuts(sessionId: string, notify: (message: string, isError?: b
     setLoading(true)
     try {
       const lut = await current.loader.load(entry.raw_url)
-      if (!current.signal.aborted && revision === generation.current) setActive({ id, lut })
+      if (!current.signal.aborted && revision === generation.current) {
+        selection.current.active = { id, lut }
+        setActive(selection.current.active)
+      }
     } catch (error) {
       if (current.signal.aborted || revision !== generation.current) return
-      setRequestedId(active?.id ?? '')
+      selection.current.requested = selection.current.active?.id ?? ''
+      setRequestedId(selection.current.requested)
       notify(error instanceof Error ? error.message : '无法读取 LUT', true)
     } finally {
       if (!current.signal.aborted && revision === generation.current) setLoading(false)
     }
-  }
+  }, [list, notify])
 
-  async function upload(file: File) {
+  const loadPreview = useCallback((url: string) => context.current?.loader.loadPreview(url), [])
+
+  const remove = useCallback(async (id: string) => {
+    const current = context.current
+    const entry = list.find(lut => lut.id === id)
+    if (!current || entry?.source !== 'custom' || current.deleting.has(id) || current.deleted.has(id)) return
+    current.deleting.add(id)
+    if (selection.current.requested === id || selection.current.active?.id === id) void select('')
+    try {
+      const { deleted } = await deleteLut(id, current.signal)
+      if (!deleted) throw new Error('LUT 删除失败')
+      if (current.signal.aborted) return
+      current.deleted.add(id)
+      current.loader.forget(entry.raw_url)
+      setList(previous => previous.filter(lut => lut.id !== id))
+      notify('已删除自定义 LUT')
+    } catch (error) {
+      if (!current.signal.aborted) notify(error instanceof Error ? error.message : 'LUT 删除失败', true)
+    } finally {
+      current.deleting.delete(id)
+    }
+  }, [list, notify, select])
+
+  const upload = useCallback(async (file: File) => {
     const current = context.current
     if (!current || uploading) return
     const revision = generation.current
@@ -152,7 +196,7 @@ export function useLuts(sessionId: string, notify: (message: string, isError?: b
     } finally {
       if (!current.signal.aborted) setUploading(false)
     }
-  }
+  }, [notify, select, uploading])
 
-  return { list, active, requestedId, select, upload, uploading, loading }
+  return { list, active, requestedId, select, upload, remove, loadPreview, uploading, loading }
 }

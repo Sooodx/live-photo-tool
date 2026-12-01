@@ -1,6 +1,12 @@
-export type Adjustments = Record<'exposure' | 'contrast' | 'highlights' | 'shadows' | 'whites' | 'blacks', number>
+export type Adjustments = Record<
+  'temperature' | 'tint' | 'saturation' | 'exposure' | 'contrast' | 'highlights' | 'shadows' | 'whites' | 'blacks',
+  number
+>
 
 export const neutralAdjustments: Adjustments = {
+  temperature: 0,
+  tint: 0,
+  saturation: 0,
   exposure: 0,
   contrast: 0,
   highlights: 0,
@@ -17,6 +23,19 @@ export interface Selection {
 
 export type OutputFormat = 'apple' | 'samsung'
 export type WorkspaceMode = 'edit' | 'live'
+
+export const cleanExportName = (name: string) => name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120) || 'IMG_0001'
+
+export function exportFilename(name: string, format: OutputFormat) {
+  const clean = cleanExportName(name)
+  if (format === 'apple') return `${clean}.zip`
+  return `${clean.startsWith('MV') ? '' : 'MV'}${clean}.jpg`
+}
+
+export function exportVideoDimensions(width: number, height: number, format: OutputFormat) {
+  const scale = format === 'samsung' ? Math.min(1, 1920 / Math.max(width, height)) : 1
+  return [width, height].map(dimension => Math.max(2, 2 * Math.floor(Math.round(dimension * scale) / 2)))
+}
 
 export const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
 

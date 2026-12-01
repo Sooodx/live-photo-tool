@@ -18,6 +18,7 @@ export function UploadDropzone({ progress, error, disabled, onFile }: {
   const depth = useRef(0)
   const [dragging, setDragging] = useState(false)
   const percent = clamp(Math.round(progress?.value ?? 0), 0, 100)
+  const available = !disabled && !progress
   return (
     <main className="import-page">
       <section className="import-card">
@@ -26,16 +27,20 @@ export function UploadDropzone({ progress, error, disabled, onFile }: {
           <p>选择一个视频，剪辑并调色后导出动态照片。</p>
         </header>
         <div
-          className={`dropzone ${dragging ? 'drag-over' : ''}`}
+          className={`dropzone${available && dragging ? ' drag-over' : ''}`}
+          data-available={available || undefined}
+          onClick={event => {
+            if (available && event.target !== input.current) input.current?.click()
+          }}
           onDragEnter={event => {
             event.preventDefault()
-            if (disabled) return
+            if (!available) return
             depth.current++
             setDragging(true)
           }}
           onDragOver={event => {
             event.preventDefault()
-            event.dataTransfer.dropEffect = disabled ? 'none' : 'copy'
+            event.dataTransfer.dropEffect = available ? 'copy' : 'none'
           }}
           onDragLeave={event => {
             event.preventDefault()
@@ -47,14 +52,14 @@ export function UploadDropzone({ progress, error, disabled, onFile }: {
             depth.current = 0
             setDragging(false)
             const file = event.dataTransfer.files[0]
-            if (file && !disabled) onFile(file)
+            if (file && available) onFile(file)
           }}
         >
           <input ref={input} type="file" accept=".mov,.mp4,video/quicktime,video/mp4" hidden aria-label="导入视频文件"
             onChange={event => {
               const file = event.currentTarget.files?.[0]
               event.currentTarget.value = ''
-              if (file && !disabled) onFile(file)
+              if (file && available) onFile(file)
             }} />
           <div className="import-symbol" aria-hidden="true">
             {progress ? <FileVideo size={37} strokeWidth={1.45} /> : <UploadCloud size={40} strokeWidth={1.35} />}
@@ -72,7 +77,7 @@ export function UploadDropzone({ progress, error, disabled, onFile }: {
             <>
               <h2>拖放视频到这里</h2>
               <p className="file-types"><Film size={14} /> MOV / MP4</p>
-              <button className="button primary" disabled={disabled} onClick={() => input.current?.click()}>
+              <button className="button primary" type="button" disabled={!available}>
                 选择视频 <ArrowUpRight size={16} />
               </button>
             </>

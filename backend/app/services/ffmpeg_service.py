@@ -4,10 +4,14 @@ import json
 import logging
 import math
 import subprocess
+import sys
 import tempfile
+from array import array
+from contextlib import contextmanager, suppress
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable
+from threading import Event, Thread
+from typing import Callable, Iterator, Sequence
 
 from app.config import PROXY_MAX_EDGE, THUMBNAIL_FPS, THUMBNAIL_HEIGHT
 from app.schemas import VideoMetadata
@@ -17,20 +21,69 @@ logger = logging.getLogger(__name__)
 _FFMPEG = ["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y"]
 _MAP_VIDEO = ["-map", "0:v:0"]
 _MAP_MEDIA = [*_MAP_VIDEO, "-map", "0:a:0?"]
+_WAVEFORM_NOISE_FLOOR = 32768 * 0.015  # ~-36.5 dBFS: avoid amplifying digital silence/hiss
+_WAVEFORM_COMPRESSION_GAMMA = 0.6      # Perceptual nonlinear compression for quiet detail
 
 
 class FFmpegError(RuntimeError):
     """A media tool failed or returned invalid output."""
 
 
-def _run(command: list[str]) -> str:
+class FFmpegCancelled(Exception):
+    """A media operation was cancelled."""
+
+
+def check_cancelled(cancel_event: Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise FFmpegCancelled
+
+
+def _stop_on_cancel(process: subprocess.Popen, cancel_event: Event, finished: Event) -> None:
+    while not finished.is_set():
+        if cancel_event.wait(0.05):
+            with suppress(ProcessLookupError):
+                process.terminate()
+                if not finished.wait(0.5):
+                    process.kill()
+            return
+
+
+@contextmanager
+def _managed_process(
+    command: list[str], cancel_event: Event | None = None, **options,
+) -> Iterator[subprocess.Popen]:
+    check_cancelled(cancel_event)
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=True)
-    except subprocess.CalledProcessError as exc:
-        raise FFmpegError(f"{command[0]}: {exc.stderr.strip()[-4000:]}") from exc
+        process = subprocess.Popen(command, **options)
     except OSError as exc:
         raise FFmpegError(f"Cannot run {command[0]}") from exc
-    return result.stdout
+
+    with process:
+        finished = Event() if cancel_event is not None else None
+        watcher = None
+        if finished is not None:
+            watcher = Thread(target=_stop_on_cancel, args=(process, cancel_event, finished))
+            watcher.start()
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            if watcher is not None:
+                finished.set()
+                watcher.join()
+
+
+def _run(command: list[str], *, cancel_event: Event | None = None) -> str:
+    with _managed_process(
+        command, cancel_event, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as process:
+        stdout, stderr = process.communicate()
+        check_cancelled(cancel_event)
+        if process.returncode:
+            raise FFmpegError(f"{command[0]}: {stderr.strip()[-4000:]}")
+        return stdout
 
 
 def probe(path: Path) -> VideoMetadata:
@@ -79,21 +132,17 @@ def thumbnail_width(video: VideoMetadata) -> int:
 
 
 def _run_with_progress(
-    command: list[str], duration: float, on_progress: Callable[[int], None]
+    command: list[str], duration: float, on_progress: Callable[[int], None],
+    cancel_event: Event | None = None,
 ) -> None:
     # A file lets FFmpeg write stderr without blocking while we read stdout.
     with tempfile.TemporaryFile() as errors:
-        try:
-            process = subprocess.Popen(
-                [*_FFMPEG, "-progress", "pipe:1", "-nostats", "-stats_period", "0.05", *command],
-                stdout=subprocess.PIPE, stderr=errors, text=True,
-            )
-        except OSError as exc:
-            raise FFmpegError("Cannot run ffmpeg") from exc
-
         progress = 0
-        with process, process.stdout as output:
-            for line in output:
+        with _managed_process(
+            [*_FFMPEG, "-progress", "pipe:1", "-nostats", "-stats_period", "0.05", *command],
+            cancel_event, stdout=subprocess.PIPE, stderr=errors, text=True,
+        ) as process:
+            for line in process.stdout:
                 key, _, value = line.strip().partition("=")
                 # Both fields report microseconds, including the legacy out_time_ms.
                 if key in {"out_time_us", "out_time_ms"} and value.lstrip("-").isdigit():
@@ -101,7 +150,9 @@ def _run_with_progress(
                     if percent > progress:
                         progress = percent
                         on_progress(progress)
-            if process.wait():
+            returncode = process.wait()
+            check_cancelled(cancel_event)
+            if returncode:
                 errors.seek(0, 2)
                 errors.seek(max(0, errors.tell() - 4000))
                 raise FFmpegError(errors.read().decode(errors="replace").strip())
@@ -132,6 +183,52 @@ def generate_thumbnails(
     ], video.duration, on_progress)
 
 
+def normalize_waveform_peaks(amplitudes: Sequence[int]) -> list[float]:
+    """Apply adaptive peak normalization and perceptual nonlinear compression."""
+    if not amplitudes:
+        return []
+    peak = max(amplitudes)
+    if peak <= 0:
+        return [0.0] * len(amplitudes)
+    # Reference a high percentile so isolated transient spikes do not flatten quieter audio,
+    # while staying bounded by half the true peak and a minimum noise floor.
+    ordered = sorted(amplitudes)
+    percentile = ordered[min(len(ordered) - 1, int(len(ordered) * 0.98))]
+    reference = max(percentile, peak * 0.5, _WAVEFORM_NOISE_FLOOR)
+    return [
+        round(min(1.0, amplitude / reference) ** _WAVEFORM_COMPRESSION_GAMMA, 3)
+        if amplitude > 0 else 0.0
+        for amplitude in amplitudes
+    ]
+
+
+def generate_waveform(src: Path, dst: Path, video: VideoMetadata) -> None:
+    peaks = []
+    if video.has_audio:
+        bucket_count = max(120, min(600, round(video.duration * 20)))
+        expected_samples = max(1, round(video.duration * 8000))
+        amplitudes = [0] * bucket_count
+        sample_index = 0
+        try:
+            with _managed_process([
+                "ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-i", str(src),
+                "-map", "0:a:0?", "-ac", "1", "-ar", "8000", "-f", "s16le", "-",
+            ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+                while chunk := process.stdout.read(16384):
+                    samples = array("h", chunk[:len(chunk) - len(chunk) % 2])
+                    if sys.byteorder == "big":
+                        samples.byteswap()
+                    for sample in samples:
+                        bucket = min(bucket_count - 1, sample_index * bucket_count // expected_samples)
+                        amplitudes[bucket] = max(amplitudes[bucket], abs(sample))
+                        sample_index += 1
+                if process.wait() == 0 and sample_index:
+                    peaks = normalize_waveform_peaks(amplitudes)
+        except (FFmpegError, OSError):
+            logger.warning("Audio waveform decoding failed for %s", src, exc_info=True)
+    dst.write_text(json.dumps({"peaks": peaks}), encoding="utf-8")
+
+
 def process_session(session: Session) -> None:
     try:
         with tempfile.TemporaryDirectory(prefix="processing-", dir=session.work_dir) as temporary:
@@ -146,9 +243,16 @@ def process_session(session: Session) -> None:
             session.update_status(stage="thumbnails", proxy_progress=80)
             generate_thumbnails(
                 session.original_path, thumbnails, session.video,
-                lambda percent: session.update_status(proxy_progress=80 + percent * 20 // 100),
+                lambda percent: session.update_status(proxy_progress=80 + percent * 18 // 100),
             )
             thumbnails.replace(session.thumbnails_dir)
+            session.update_status(proxy_progress=98)
+            waveform = work_dir / session.waveform_path.name
+            try:
+                generate_waveform(session.original_path, waveform, session.video)
+                waveform.replace(session.waveform_path)
+            except OSError:
+                logger.exception("Waveform could not be saved for session %s", session.session_id)
         session.update_status(status="ready", stage="ready", proxy_progress=100)
     except Exception:
         logger.exception("Proxy or thumbnail generation failed for session %s", session.session_id)
@@ -165,6 +269,7 @@ def render_image(
     adjustments: dict | None,
     video_duration: float,
     dimensions: tuple[int | None, int | None] = (None, None),
+    cancel_event: Event | None = None,
 ) -> None:
     vf = build_video_filter(lut_path, intensity, adjustments, *dimensions)
     options = ["-pix_fmt", "yuvj420p", "-q:v", "2"] if dst.suffix == ".jpg" else []
@@ -174,7 +279,7 @@ def render_image(
         _run([
             *_FFMPEG, "-ss", f"{seek:.6f}", "-i", str(src), *_MAP_VIDEO,
             "-vf", filters, "-frames:v", "1", *options, "-update", "1", str(dst),
-        ])
+        ], cancel_event=cancel_event)
 
     if timestamp < video_duration:
         try:
@@ -209,29 +314,42 @@ def render_clip(
     video_duration: float,
     intensity: float,
     adjustments: dict | None,
+    mute_audio: bool = False,
     preview: bool = False,
     brand: str | None = None,
+    cancel_event: Event | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> None:
     vf = build_video_filter(lut_path, intensity, adjustments, *dimensions)
     encoding = (
-        ["-crf", "23", "-preset", "fast", "-b:a", "96k"] if preview else
-        ["-profile:v", "high", "-crf", "18", "-preset", "slow", "-b:a", "128k"]
+        ["-crf", "23", "-preset", "fast"] if preview else
+        ["-profile:v", "high", "-crf", "18", "-preset", "slow"]
     )
+    audio_output = ["-an"] if mute_audio else ["-c:a", "aac", "-b:a", "96k" if preview else "128k"]
+    stream_map = _MAP_VIDEO if mute_audio else _MAP_MEDIA
     seek = ["-ss", f"{in_point:.6f}", "-i", str(src)]
+    encode_duration = max(duration, 0.000001)
     output = [
-        "-t", f"{max(duration, 0.000001):.6f}",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-        *encoding, "-write_tmcd", "0",
+        "-t", f"{encode_duration:.6f}",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        *encoding, *audio_output, "-write_tmcd", "0",
     ]
     if brand:
         output.extend(["-brand", brand])
     output.extend(["-movflags", "+faststart", str(dst)])
-    _run([*_FFMPEG, *seek, *_MAP_MEDIA, "-vf", vf, *output])
+
+    def encode(command: list[str]) -> None:
+        if on_progress is None:
+            _run([*_FFMPEG, *command], cancel_event=cancel_event)
+        else:
+            _run_with_progress(command, encode_duration, on_progress, cancel_event)
+
+    encode([*seek, *stream_map, "-vf", vf, *output])
 
     if _run([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=index", "-of", "csv=p=0", str(dst),
-    ]).strip():
+    ], cancel_event=cancel_event).strip():
         return
 
     # A cut between frame timestamps can leave a file with only audio or no streams.
@@ -239,13 +357,37 @@ def render_clip(
         still = Path(directory) / "frame.png"
         render_image(
             src, in_point, lut_path, still, intensity=intensity, adjustments=adjustments,
-            video_duration=video_duration, dimensions=dimensions,
+            video_duration=video_duration, dimensions=dimensions, cancel_event=cancel_event,
         )
-        _run([*_FFMPEG, "-loop", "1", "-i", str(still), *seek, *_MAP_VIDEO, "-map", "1:a:0?", *output])
+        fallback_audio_map = [] if mute_audio else ["-map", "1:a:0?"]
+        encode(["-loop", "1", "-i", str(still), *seek, *_MAP_VIDEO, *fallback_audio_map, *output])
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
+
+
+def compute_color_matrix(adj: dict) -> tuple[float, ...] | None:
+    if all(abs(adj.get(key, 0)) <= 1e-3 for key in ("temperature", "tint", "saturation")):
+        return None
+
+    lr, lg, lb = 0.2126, 0.7152, 0.0722
+    t = _clamp(adj.get("temperature", 0) / 100.0, -1.0, 1.0)
+    m = _clamp(adj.get("tint", 0) / 100.0, -1.0, 1.0)
+    gr = 2.0 ** (0.35 * t + 0.12 * m)
+    gg = 2.0 ** (-0.24 * m)
+    gb = 2.0 ** (-0.35 * t + 0.12 * m)
+    luma_norm = lr * gr + lg * gg + lb * gb
+    gains = (gr / luma_norm, gg / luma_norm, gb / luma_norm)
+
+    s = _clamp(1.0 + adj.get("saturation", 0) / 100.0, 0.0, 2.0)
+    r, g, b = lr * (1 - s), lg * (1 - s), lb * (1 - s)
+    saturation = ((r + s, g, b), (r, g + s, b), (r, g, b + s))
+    return tuple(
+        round(_clamp(coefficient * gain, -2.0, 2.0), 6)
+        for row in saturation
+        for coefficient, gain in zip(row, gains)
+    )
 
 
 def _lut3d_filter(lut_path: Path) -> str:
@@ -293,10 +435,16 @@ def _build_tone_curve(adj: dict) -> str | None:
 
 
 def _tone_filters(adj: dict | None) -> list[str]:
-    """把色调调整字典转为 FFmpeg 滤镜片段列表（顺序：曝光 → 对比度 → 分区曲线）。"""
+    """把调整字典转为 FFmpeg 滤镜片段（色彩矩阵 → 曝光 → 对比度 → 分区曲线）。"""
     if not adj:
         return []
     parts: list[str] = []
+
+    matrix = compute_color_matrix(adj)
+    if matrix is not None:
+        channels = ("rr", "rg", "rb", "gr", "gg", "gb", "br", "bg", "bb")
+        options = ":".join(f"{channel}={value:.6f}" for channel, value in zip(channels, matrix))
+        parts.extend(("format=rgb24", f"colorchannelmixer={options}"))
 
     # 曝光：滑块 ±100 映射到 ±2 EV（exposure 滤镜以光圈级 stops 为单位）
     ev = _clamp(adj.get("exposure", 0) / 100.0 * 2.0, -3.0, 3.0)

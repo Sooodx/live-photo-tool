@@ -12,6 +12,7 @@ import uuid
 import zipfile
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 
 import pillow_heif
 from PIL import Image
@@ -43,7 +44,7 @@ def png_to_heic(png_path: Path, heic_path: Path, content_id: str) -> Path:
     return heic_path
 
 
-def inject_mov_content_id(mov_path: Path, content_id: str) -> None:
+def inject_mov_content_id(mov_path: Path, content_id: str, *, cancel_event: Event | None = None) -> None:
     """向 MOV 的 moov/udta 注入 com.apple.quicktime.content.identifier。
 
     使用 ffmpeg 的 metadata 选项写入，避免手工拼接 atom 二进制。
@@ -59,7 +60,7 @@ def inject_mov_content_id(mov_path: Path, content_id: str) -> None:
         "-movflags", "use_metadata_tags+faststart",
         str(tmp),
     ]
-    _run(cmd)
+    _run(cmd, cancel_event=cancel_event)
     tmp.replace(mov_path)
 
 

@@ -145,6 +145,10 @@ def raw_url(lut_id: str) -> str:
     return f"/api/luts/{quote(lut_id, safe='')}/raw"
 
 
+class ProtectedLutError(PermissionError):
+    """The LUT is part of the built-in or mounted library."""
+
+
 def _builtin_luts() -> Iterator[tuple[LutItem, Path]]:
     for file, path, size in _cube_files(_BUILTIN_DIR):
         entry = _BUILTIN_LUTS.get(file.name)
@@ -210,6 +214,21 @@ class LutService:
             if uploaded is not None:
                 return uploaded[1]
         return None
+
+    def delete(self, lut_id: str) -> bool:
+        if lut_id.startswith(("builtin_", "user_")):
+            raise ProtectedLutError("仅允许删除用户上传的自定义 LUT")
+        if not _UPLOAD_ID.fullmatch(lut_id) or self.uploads_dir.is_symlink():
+            return False
+        entry = self.uploads_dir / lut_id
+        if entry.is_symlink() or not entry.is_dir():
+            return False
+        with tempfile.TemporaryDirectory(prefix=".delete-", dir=self.uploads_dir) as temporary:
+            try:
+                entry.rename(Path(temporary) / "lut")
+            except FileNotFoundError:
+                return False
+        return True
 
     def upload(self, filename: str, source: BinaryIO, max_bytes: int) -> LutUploadResponse:
         if Path(filename).suffix.lower() != ".cube":

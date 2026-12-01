@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from app.routers.sessions import SettingsDep, Upload, require_session, upload_filename
-from app.schemas import LutsResponse, LutUploadResponse
-from app.services.lut_service import LutService
+from app.schemas import DeleteResponse, LutsResponse, LutUploadResponse
+from app.services.lut_service import LutService, ProtectedLutError
 from app.services.session_manager import UploadTooLarge
 
 router = APIRouter(prefix="/api")
@@ -33,6 +33,19 @@ def raw_lut(lut_id: str, service: LutServiceDep) -> FileResponse:
     if path is None:
         raise HTTPException(404, "LUT 不存在")
     return FileResponse(path, media_type="text/plain; charset=utf-8", headers=_CACHE_HEADERS)
+
+
+@router.delete("/luts/{lut_id}")
+def delete_lut(lut_id: str, service: LutServiceDep) -> DeleteResponse:
+    try:
+        deleted = service.delete(lut_id)
+    except ProtectedLutError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, "无法删除 LUT") from exc
+    if not deleted:
+        raise HTTPException(404, "LUT 不存在")
+    return DeleteResponse(deleted=True)
 
 
 @router.post("/session/{session_id}/lut/upload", dependencies=[Depends(require_session)])
