@@ -3,6 +3,7 @@
 .gitignore
 .serena
 .claude
+assets
 docs
 **/.venv
 **/__pycache__
